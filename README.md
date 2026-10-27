@@ -2,7 +2,7 @@
 
 Viam module for safely executing contract-validated arm policies. It ships two resources: `viam-labs:arm-policy:cosmos`, an `rdk:service:mlmodel` that owns a Cosmos/OpenPI export deployed as a Viam `ml_model` package and serves it through the standard MLModel `Infer`/`Metadata` API; and `viam-labs:arm-policy:policy`, a generic controller component that gathers observations from typed arm, gripper, and camera dependencies, calls the MLModel, validates and conditions returned trajectories, and dispatches only a bounded safe prefix.
 
-The MLModel service never downloads models itself; viam-server deploys the package referenced by `model_path`. The service provisions a pinned Cosmos checkout with its upstream CUDA 13 policy-server dependency groups on first start and supervises the resulting server. The controller starts in `wait_contract` until the MLModel publishes a valid contract and stays fail-closed until then; it uses neither Cosmos nor Torch/CUDA, so it can run on the robot while inference runs on a GPU part.
+The MLModel service never downloads models itself; viam-server deploys the package referenced by `model_path`. The module's `first_run` script installs a pinned Cosmos checkout with its upstream CUDA 13 policy-server dependency groups once per module version; if that did not run (for example after `viam module reload-local`), the service's first start installs it instead. The service supervises the resulting server. The controller starts in `wait_contract` until the MLModel publishes a valid contract and stays fail-closed until then; it uses neither Cosmos nor Torch/CUDA, so it can run on the robot while inference runs on a GPU part.
 
 ## Models
 
