@@ -4,6 +4,12 @@ An `rdk:component:generic` controller that captures camera and joint observation
 
 The controller never imports or installs Cosmos, Torch, or CUDA dependencies. It can run on the robot while the MLModel service runs on a GPU part reached through a remote.
 
+**Remote deployment:** the controller caches the validated model execution
+contract after its first metadata fetch. After changing a remote model's
+execution contract, manually reconfigure the controller or restart its controller
+module before executing again. Remote model updates do not automatically refresh
+the cached contract.
+
 ## Configuration
 
 ```json
@@ -49,7 +55,7 @@ See the [MLModel service documentation](viam-labs_arm-policy_cosmos.md) for its 
 
 | Name | Default | Description |
 |---|---:|---|
-| `world` | `sim-world` | Generic world resource used when an execute command sets `progress_prop`. Set to `null` when no world resource is available. |
+| `world` | `null` | Optional Generic world resource used when an execute command sets `progress_prop`. Omit for physical execution; configure explicitly (for example, `"sim-world"`) to enable world-backed progress diagnostics. |
 | `arm` | `pick-arm` | Arm resource receiving validated targets. |
 | `gripper` | `pick-gripper` | Gripper resource receiving commands selected by the policy contract's embodiment. |
 | `fixed_camera` | `scene-cam` | Camera returning exactly one 1280x720 or 640x360 image. |
@@ -109,6 +115,10 @@ until the package is deployed and the contract is valid; `execute` (including
 observation, inference, safety validation, and motion) fails closed with the
 missing or invalid contract reason. An explicit `policy_contract_path` takes
 precedence and is parsed and safety-validated during reconfigure.
+
+Once ready, the validated contract remains cached until controller
+reconfiguration or a controller module restart; changing only the remote
+MLModel service does not refresh it.
 
 The policy server runs with Cosmos guardrails disabled. They are prompt-safety
 models fetched from a gated Hugging Face repository; arm safety is enforced by

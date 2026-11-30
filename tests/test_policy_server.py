@@ -57,6 +57,7 @@ class CapturingLogger:
 class CapturingSupervisor:
     def __init__(self):
         self.commands = []
+        self.log_path = Path("/tmp/policy-server.log")
 
     def start(self, command, host, port, readiness_timeout, environment=None):
         self.commands.append(command)
@@ -234,8 +235,6 @@ def test_policy_logs_redacted_startup_failure(tmp_path, monkeypatch):
         assert len(logger.errors) == 1
         assert "start failed" in logger.errors[0]
         assert "inherited-secret" not in logger.errors[0]
-        assert len(logger.infos) == 1
-        assert "start requested" in logger.infos[0]
 
     asyncio.run(scenario())
 
@@ -253,15 +252,16 @@ def test_policy_logs_server_start_and_readiness(tmp_path, monkeypatch):
             lambda *args: _server_command(port, 30, 0),
         )
 
-        result = await policy._start_policy_server()
-
-        assert result["state"] == "healthy"
-        assert len(logger.infos) == 2
-        assert "start requested" in logger.infos[0]
-        assert "ready" in logger.infos[1]
-        assert f"pid={result['pid']}" in logger.infos[1]
-        assert logger.errors == []
-        await asyncio.to_thread(policy._policy_server.stop)
+        try:
+            result = await policy._start_policy_server()
+            assert result["state"] == "healthy"
+            assert any(
+                "ready" in entry and f"pid={result['pid']}" in entry
+                for entry in logger.infos
+            )
+            assert logger.errors == []
+        finally:
+            await asyncio.to_thread(policy._policy_server.stop)
 
     asyncio.run(scenario())
 

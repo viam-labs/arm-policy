@@ -1,6 +1,8 @@
 import asyncio
 import json
 import threading
+from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -39,6 +41,7 @@ class RecordingServer:
     def __init__(self):
         self.starts = []
         self.stops = 0
+        self.log_path = Path("/tmp/policy-server/cosmos.log")
 
     def start(self, command, host, port, readiness_timeout, environment=None):
         self.starts.append(command)
@@ -229,14 +232,53 @@ def test_infer_rejects_malformed_inputs_before_connecting(mutate, error):
     asyncio.run(scenario())
 
 
-def test_infer_rejects_text_errors_and_bad_shapes():
+def test_infer_rejects_text_errors():
     async def scenario():
         service = SocketCosmos(FakeSocket("traceback from the server"))
         with pytest.raises(RuntimeError, match="text error"):
             await service.infer(_inputs())
-        service.socket = FakeSocket(pack_message({"action": np.zeros((31, 7))}))
-        with pytest.raises(ValueError, match="shape"):
+        assert service.socket.closed.is_set()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [
+        np.zeros((31, 7), dtype=np.float64),
+        np.zeros((32, 6), dtype=np.int32),
+        np.zeros(7, dtype=np.float32),
+        np.zeros((0, 7), dtype=np.float32),
+        np.full((32, 7), np.nan, dtype=np.float32),
+        np.full((32, 7), np.inf, dtype=np.float32),
+    ],
+)
+def test_infer_forwards_untrusted_numeric_actions_for_controller_validation(actions):
+    async def scenario():
+        service = SocketCosmos(FakeSocket(pack_message({"action": actions})))
+        outputs = await service.infer(_inputs())
+        result = outputs[ACTION_TENSOR]
+        assert result.shape == actions.shape
+        assert result.dtype == np.float32
+        expected = actions.astype(np.float32)
+        if expected.ndim == 2 and expected.shape[1] == 7:
+            expected[:, 6] = 1.0 - expected[:, 6]
+        np.testing.assert_array_equal(result, expected)
+        assert service.socket.closed.is_set()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [None, [[0.0] * 7] * 32, np.full((32, 7), "bad"), np.zeros((32, 7), dtype=bool)],
+)
+def test_infer_rejects_non_array_and_non_numeric_protocol_actions(actions):
+    async def scenario():
+        service = SocketCosmos(FakeSocket(pack_message({"action": actions})))
+        with pytest.raises(ValueError, match="NumPy array|numeric"):
             await service.infer(_inputs())
+        assert service.socket.closed.is_set()
 
     asyncio.run(scenario())
 
@@ -397,5 +439,189 @@ def test_connect_failure_reports_managed_server_state(monkeypatch):
             match="managed policy server is absent; last error: RuntimeError: did not become ready",
         ):
             await service.infer(_inputs())
+
+    asyncio.run(scenario())
+
+
+def test_slow_start_logs_bounded_progress_and_stops_after_ready(tmp_path, monkeypatch, caplog):
+    real_wait = asyncio.wait
+    server = RecordingServer()
+    entered, release = threading.Event(), threading.Event()
+    waits = []
+
+    def start(*args):
+        entered.set()
+        assert release.wait(5)
+        return {"state": "healthy", "pid": 1}
+
+    server.start = start
+    monkeypatch.setattr(
+        "viam_arm_policy.cosmos_policy.PolicyServerSupervisor", lambda root, name: server
+    )
+    monkeypatch.setattr("viam_arm_policy.cosmos_policy.validate_runtime_manifest", lambda model: {})
+
+    async def slow_wait(tasks, *, timeout):
+        waits.append(timeout)
+        if len(waits) == 1:
+            assert await asyncio.to_thread(entered.wait, 2)
+            return set(), set(tasks)
+        release.set()
+        return await real_wait(tasks, timeout=2)
+
+    monkeypatch.setattr("viam_arm_policy.cosmos_policy.asyncio.wait", slow_wait)
+
+    async def scenario():
+        service = CosmosPolicy.new(_config({"model_path": str(tmp_path)}), {})
+        try:
+            await asyncio.wait_for(service._server_task, 3)
+            status = await service.get_status()
+            assert status["starting"] is False
+            assert "startup is still in progress" not in await service._unreachable_detail()
+        finally:
+            release.set()
+            await service.close()
+
+    with caplog.at_level("INFO"):
+        asyncio.run(scenario())
+    progress = [record.getMessage() for record in caplog.records if "startup in progress" in record.getMessage()]
+    assert len(progress) == 1
+    assert "/healthz" in progress[0]
+    assert str(server.log_path) in progress[0]
+    assert all(timeout >= 10 for timeout in waits)
+
+
+@pytest.mark.parametrize("close_during_start", [False, True])
+def test_start_failure_or_close_cleans_up_startup_task(tmp_path, monkeypatch, caplog, close_during_start):
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    server = RecordingServer()
+
+    def validate(model):
+        entered.set()
+        try:
+            assert release.wait(5)
+            raise ValueError("export digest mismatch")
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(
+        "viam_arm_policy.cosmos_policy.PolicyServerSupervisor", lambda root, name: server
+    )
+    monkeypatch.setattr("viam_arm_policy.cosmos_policy.validate_runtime_manifest", validate)
+
+    async def scenario():
+        service = CosmosPolicy.new(_config({"model_path": str(tmp_path)}), {})
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            pending = await service.get_status()
+            assert pending["state"] == "starting"
+            assert pending["starting"] is True
+            assert "validat" in pending["startup_stage"]
+            assert "startup is still in progress" in await service._unreachable_detail()
+            if close_during_start:
+                await service.close()
+            release.set()
+            assert await asyncio.to_thread(finished.wait, 2)
+            if not close_during_start:
+                await asyncio.wait_for(service._server_task, 2)
+            status = await service.get_status()
+            assert status["starting"] is False
+            assert status["startup_stage"] == ""
+            assert status["state"] == ("closed" if close_during_start else "absent")
+            if not close_during_start:
+                assert "export digest mismatch" in status["last_error"]
+                assert str(server.log_path) in caplog.text
+            assert not [task for task in asyncio.all_tasks() if task is not asyncio.current_task() and not task.done()]
+        finally:
+            release.set()
+            await service.close()
+
+    asyncio.run(scenario())
+
+
+def test_get_status_rpc_reports_startup_ready_outage_and_exit(tmp_path, monkeypatch):
+    from grpclib.client import Channel
+    from viam.rpc.server import Server
+    from viam.services.mlmodel.client import MLModelClient
+
+    entered, release = threading.Event(), threading.Event()
+    snapshot = {"state": "starting", "pid": 123, "log_path": "/tmp/cosmos.log"}
+    server = RecordingServer()
+    server.status = lambda: dict(snapshot)
+    server.running = lambda: True
+    failure = None
+    server.poll_failure = lambda: failure
+
+    def start(*args):
+        entered.set()
+        assert release.wait(5)
+        snapshot["state"] = "healthy"
+        return dict(snapshot)
+
+    server.start = start
+    monkeypatch.setattr(
+        "viam_arm_policy.cosmos_policy.PolicyServerSupervisor", lambda root, name: server
+    )
+    monkeypatch.setattr("viam_arm_policy.cosmos_policy.validate_runtime_manifest", lambda model: {})
+
+    async def scenario():
+        nonlocal failure
+        service = CosmosPolicy.new(_config({"model_path": str(tmp_path)}), {})
+        ready = asyncio.Event()
+        watch = service._watch_policy_server
+
+        async def watch_started():
+            ready.set()
+            await watch()
+
+        service._watch_policy_server = watch_started
+        rpc = Server([service])
+        await rpc._server.start("127.0.0.1", 0)
+        channel = Channel("127.0.0.1", rpc._server._server.sockets[0].getsockname()[1])
+        client = MLModelClient("cosmos", channel)
+        try:
+            assert await asyncio.to_thread(entered.wait, 2)
+            pending = await client.get_status(timeout=2)
+            assert pending["state"] == "starting" and pending["starting"] is True
+            release.set()
+            await asyncio.wait_for(ready.wait(), 2)
+            status = await client.get_status(timeout=2)
+            assert status["state"] == "healthy" and status["last_error"] == ""
+            assert not service._server_task.done()
+            snapshot["state"] = "starting"
+            outage = await client.get_status(timeout=2)
+            assert outage["state"] == "unhealthy" and outage["starting"] is False
+            assert "startup is still in progress" not in await service._unreachable_detail()
+            snapshot.update(state="exited", exit_status=9)
+            failure = SimpleNamespace(
+                process=SimpleNamespace(pid=123), exit_status=9,
+                log_path="/tmp/cosmos.log", detail="worker crashed",
+            )
+            await asyncio.wait_for(service._server_task, 2)
+            exited = await client.get_status(timeout=2)
+            assert exited["state"] == "exited"
+            assert exited["exit_status"] == 9
+            assert exited["last_error"] == "exited with status 9"
+        finally:
+            release.set()
+            channel.close()
+            rpc._server.close()
+            await rpc._server.wait_closed()
+            await service.close()
+
+    asyncio.run(scenario())
+
+
+def test_external_status_does_not_claim_health():
+    async def scenario():
+        service = CosmosPolicy.new(
+            _config({"model_path": "/tmp/policy-model", "server_uri": "ws://gpu:9000"}), {}
+        )
+        try:
+            status = await service.get_status()
+            assert status["state"] == "external"
+            assert status["managed"] is False and status["starting"] is False
+            assert status["server_uri"] == "ws://gpu:9000"
+        finally:
+            await service.close()
 
     asyncio.run(scenario())

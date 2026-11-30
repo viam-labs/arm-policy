@@ -176,7 +176,7 @@ class Config(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    world: NonEmptyStr | None = "sim-world"
+    world: NonEmptyStr | None = None
     arm: NonEmptyStr = "pick-arm"
     gripper: NonEmptyStr = "pick-gripper"
     fixed_camera: NonEmptyStr = "scene-cam"
@@ -1552,22 +1552,22 @@ class Policy(Generic, EasyResource):
                         and np.isfinite(raw_actions).all()
                     ):
                         self._status.raw_action_chunks.append(raw_actions.tolist())
-                        self._status.conditioning.append(
-                            {
-                                "algorithm": (
-                                    TOPPRA_ALGORITHM
-                                    if conditioner_algorithm == "toppra"
-                                    else ALGORITHM
-                                ),
-                                "version": (
-                                    TOPPRA_ALGORITHM_VERSION
-                                    if conditioner_algorithm == "toppra"
-                                    else ALGORITHM_VERSION
-                                ),
-                                "selected_profile": self._config.profile.name,
-                                "rejection_reason": "",
-                            }
-                        )
+                    self._status.conditioning.append(
+                        {
+                            "algorithm": (
+                                TOPPRA_ALGORITHM
+                                if conditioner_algorithm == "toppra"
+                                else ALGORITHM
+                            ),
+                            "version": (
+                                TOPPRA_ALGORITHM_VERSION
+                                if conditioner_algorithm == "toppra"
+                                else ALGORITHM_VERSION
+                            ),
+                            "selected_profile": self._config.profile.name,
+                            "rejection_reason": "",
+                        }
+                    )
                     raw_timing = response.get("server_timing")
                     if isinstance(raw_timing, Mapping):
                         self._status.server_timing.append(_value_types(raw_timing))

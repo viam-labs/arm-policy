@@ -1,6 +1,6 @@
 # Model `viam-labs:arm-policy:cosmos`
 
-An `rdk:service:mlmodel` that owns a portable Cosmos/OpenPI export deployed as a Viam `ml_model` package. It provisions and supervises the pinned Cosmos policy server and exposes inference through `Infer` and `Metadata`. The [policy controller](viam-labs_arm-policy_policy.md) captures observations, validates and conditions trajectories, and dispatches motion; this service never commands actuators.
+An `rdk:service:mlmodel` that owns a portable Cosmos/OpenPI export deployed as a Viam `ml_model` package. It provisions and supervises the pinned Cosmos policy server and exposes inference through `Infer`, `Metadata`, and `GetStatus`. The [policy controller](viam-labs_arm-policy_policy.md) captures observations, validates and conditions trajectories, and dispatches motion; this service never commands actuators.
 
 ## Configuration
 
@@ -51,11 +51,28 @@ The prompt travels as bytes because tensors cannot carry strings and viam-server
 
 Gripper values on the MLModel API follow the contract: `0=open`, `1=closed`. The service compensates for the pinned Cosmos server's DROID gripper inversion on both input and output; controllers and direct MLModel clients must not apply another inversion.
 
+`[32, 7]` is the expected action shape, not a guarantee that a response is safe. Numeric arrays with an incorrect shape or non-finite values are forwarded as untrusted float32 tensors so the controller can reject them, hold position, and requery up to its configured rejection limit. Gripper inversion is applied only to two-dimensional arrays with seven columns. Non-array/non-numeric actions and server protocol errors remain inference errors. Direct MLModel clients must validate the action shape, finite values, joint/gripper bounds, and trajectory safety against the published contract before any motion; successful `Infer` does not certify safe actions.
+
 ### Server lifecycle
 
 The service starts the managed server in the background from `reconfigure` whenever `server_uri` is unset; there is no command to start or stop it. The server lives exactly as long as the service instance: closing the service (module or `viam-server` restart, resource removal) stops it. Because the Python module SDK rebuilds a resource on every configuration edit (close the old instance, construct the new one), every edit to the service's attributes, including a `model_path` change, stops the server and starts a fresh one, which pays the full startup cost again (typically 60–90 s once the environment is provisioned). `Metadata` works as soon as `<model_path>/policy_contract.json` is readable; `Infer` fails with the supervisor's state and the last start error until the server answers.
 
 Closing also cancels active inference, closes its WebSocket, and returns a closed-service error to active, queued, or later `Infer` calls without waiting for their client deadlines. Caller-requested cancellation remains cancellation. Supervisor shutdown prevents a delayed startup worker from launching a child after the service closes. An external server configured with `server_uri` is never stopped by the service.
+
+### Status API
+
+The Python SDK's MLModel client exposes the real `GetStatus` RPC (supported by the installed `viam-sdk` 0.85.2):
+
+```python
+from viam.services.mlmodel import MLModel
+
+model = MLModel.from_robot(robot, "cosmos")
+status = await model.get_status()
+```
+
+For a managed server, the result includes `state` (`absent`, `starting`, `healthy`, `unhealthy`, `exited`, or `closed`), `managed`, `starting`, `startup_stage`, `last_error`, and `log_path`. PID, host/port, model path, exit status, and bounded redacted diagnostic detail are included when the supervisor has them. `starting` means startup is pending, not that the exit watcher is running; it is false after readiness, failure, or close. `startup_stage` distinguishes export validation from waiting for `/healthz` while the environment is provisioned and the model loads. `last_error` preserves the last startup failure or observed unexpected exit.
+
+With `server_uri`, status reports `state="external"`, `managed=false`, `starting=false`, and the configured `server_uri`; it does not probe or claim the external server's health. `Metadata` only publishes the model contract and is not a readiness check. Managed `healthy` means `/healthz` passed, not that a complete inference or trajectory safety check passed.
 
 ### Managed policy server (MLModel service)
 
@@ -65,6 +82,6 @@ Server startup checks that the package contains the required export files and th
 
 The supervisor is intentionally a module-owned subprocess rather than s6: it needs no host package and keeps no on-disk state. The server is stopped whenever the service instance closes, because the MLModel API offers no command to stop an orphaned server afterwards.
 
-Each start emits a Viam module info log with its host and port. A successful readiness check emits a second info log with the PID, host, port, child-log path, and whether the start was idempotent. After startup, a background watcher checks for unexpected process exits and logs each failed process once, with its PID, exit status, child-log path, and a bounded, credential-redacted log tail. Deliberate stops do not emit failure notifications. The child log remains the full diagnostic record; these notifications do not replace it or constitute an inference health check.
+Each start emits a Viam module info log with its stage, host, port, and child-log path. Startup logs distinguish export validation from waiting for `/healthz` (environment provisioning/model loading); while startup remains pending, an info message repeats every 30 seconds with the current stage, elapsed time, and log path. Inspect that child log for the exact provisioner/model-loading step; the module does not infer stages from arbitrary child output. Progress logging ends on readiness, startup failure, or close. A successful readiness check emits an info log with the PID, host, port, child-log path, and whether the start was idempotent. After startup, a background watcher checks for unexpected process exits and logs each failed process once, with its PID, exit status, child-log path, and a bounded, credential-redacted log tail. Deliberate stops do not emit failure notifications. The child log remains the full diagnostic record; these notifications do not replace it or constitute an inference health check.
 
 At startup the runtime quarantines corrupt Hugging Face Hub cache metadata (tree JSON with an asterisk in `xet_hash`) left by upstream Cosmos downloads, logging both paths in the policy-server log.

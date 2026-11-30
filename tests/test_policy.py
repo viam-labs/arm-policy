@@ -4,11 +4,15 @@ import json
 import time
 from dataclasses import replace
 from io import BytesIO
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 from PIL import Image
 from viam.components.arm import Arm, JointPositions
+from viam.components.camera import Camera
+from viam.components.generic import Generic
+from viam.components.gripper import Gripper
 from viam.media.video import CameraMimeType, ViamImage
 from viam.operations import Operation
 from viam.proto.app.robot import ComponentConfig
@@ -364,7 +368,6 @@ def test_policy_config_derives_workcell_defaults(tmp_path):
     config = Config.model_validate({"policy_contract_path": str(contract_path)})
 
     assert config.dependencies == (
-        "sim-world",
         "pick-arm",
         "pick-gripper",
         "scene-cam",
@@ -870,24 +873,68 @@ def test_duration_prefix_executes_exact_20_hz_horizon():
     asyncio.run(scenario())
 
 
-def test_execution_without_world_succeeds_unless_progress_prop_is_requested():
+@pytest.mark.parametrize("world", [None, "sim-world"])
+def test_configured_controller_executes_without_implicit_world(tmp_path, world):
     async def scenario():
-        policy = FakePolicy(pack_message({"action": _actions()}))
-        policy._world = None
+        contract_path, _, _ = _write_contract(tmp_path)
+        arm = FakeArm()
+        gripper = FakeGripper()
+        model = FakeCosmos(FakeSocket(pack_message({"action": _actions()})))
+        typed_arm = Mock(spec=Arm, wraps=arm)
+        typed_arm.move_through_joint_positions_streamed = (
+            arm.move_through_joint_positions_streamed
+        )
+        dependencies = {
+            Arm.get_resource_name("pick-arm"): typed_arm,
+            Gripper.get_resource_name("pick-gripper"): Mock(spec=Gripper, wraps=gripper),
+            Camera.get_resource_name("scene-cam"): Mock(
+                spec=Camera, wraps=FakeCamera(_image(1280, 720, (1, 2, 3)))
+            ),
+            Camera.get_resource_name("wrist-cam"): Mock(
+                spec=Camera, wraps=FakeCamera(_image(640, 480, (4, 5, 6)))
+            ),
+            model.get_resource_name("cosmos"): model,
+        }
+        attrs = {
+            **_model_attrs(),
+            "fixed_camera_2": "",
+            "policy_contract_path": str(contract_path),
+        }
+        policy = Policy("policy")
+        if world is not None:
+            attrs["world"] = world
+            with pytest.raises(ValueError, match="missing typed world"):
+                policy.reconfigure(_config(attrs), dependencies)
+            dependencies[Generic.get_resource_name(world)] = arm
+            with pytest.raises(ValueError, match="missing typed world"):
+                policy.reconfigure(_config(attrs), dependencies)
+            dependencies[Generic.get_resource_name(world)] = Mock(
+                spec=Generic, wraps=FakeWorld()
+            )
+        else:
+            required, _ = Policy.validate_config(_config(attrs))
+            assert "sim-world" not in required
 
+        policy.reconfigure(_config(attrs), dependencies)
         result = await policy.do_command(
             {"command": "execute", "action_prefix_steps": 1}
         )
         assert result["state"] == "completed"
+        assert len(arm.targets) == len(gripper.targets) == 1
 
-        with pytest.raises(ValueError, match="progress_prop requires"):
-            await policy.do_command(
-                {
-                    "command": "execute",
-                    "action_prefix_steps": 1,
-                    "progress_prop": "pick_block",
-                }
-            )
+        progress_command = {
+            "command": "execute",
+            "action_prefix_steps": 1,
+            "progress_prop": "pick_block",
+        }
+        if world is None:
+            with pytest.raises(ValueError, match="progress_prop requires"):
+                await policy.do_command(progress_command)
+            assert len(arm.targets) == len(gripper.targets) == 1
+        else:
+            result = await policy.do_command(progress_command)
+            assert result["state"] == "completed"
+            assert all("tcp_to_prop_distance_m" in item for item in result["progress"])
 
     asyncio.run(scenario())
 
@@ -993,6 +1040,108 @@ def test_malformed_nonfinite_and_unsafe_chunks_move_nothing(action, error):
         assert policy._arm.targets == []
         assert policy._gripper.targets == []
         assert policy._arm.stops and policy._gripper.stops
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "action,error",
+    [
+        (np.zeros((31, 7), dtype=np.float32), "shape"),
+        (np.full((32, 7), np.nan, dtype=np.float32), "finite"),
+    ],
+)
+@pytest.mark.parametrize("rejection_budget", [0, 1])
+def test_invalid_model_tensors_hold_before_requery(action, error, rejection_budget):
+    async def scenario():
+        policy = FakePolicy(None)
+
+        class SequenceSocket(FakeSocket):
+            def __init__(self):
+                super().__init__()
+                self.responses = iter(
+                    [
+                        pack_message({"action": action}),
+                        pack_message({"action": _actions()}),
+                    ]
+                )
+
+            async def recv(self):
+                assert policy._arm.targets == []
+                assert policy._arm.streamed_batches == []
+                assert policy._gripper.targets == []
+                return next(self.responses)
+
+        policy.socket = SequenceSocket()
+        policy._policy_model.socket = policy.socket
+        result = await policy.do_command(
+            {
+                "command": "execute",
+                "action_prefix_steps": 1,
+                "max_chunks": 2,
+                "max_consecutive_rejections": rejection_budget,
+            }
+        )
+        if rejection_budget:
+            assert result["state"] == "completed"
+            assert result["inference_responses"] == result["chunks_inferred"] == 2
+            assert result["rejected_chunks"] == 1
+            assert result["executed_prefixes"] == result["actions_executed"] == 1
+            assert len(policy._arm.streamed_batches) == 1
+            assert len(policy._arm.targets) == len(policy._gripper.targets) == 1
+            assert np.asarray(result["raw_action_chunks"]).shape == (1, 32, 7)
+        else:
+            assert result["state"] == "failed"
+            assert error in result["error"]
+            assert result["inference_responses"] == 1
+            assert policy._arm.streamed_batches == []
+            assert policy._arm.targets == []
+            assert policy._gripper.targets == []
+        assert policy._arm.stops and policy._gripper.stops
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        np.zeros((31, 7), dtype=np.float32),
+        np.full((32, 7), np.nan, dtype=np.float32),
+    ],
+)
+def test_held_chunk_does_not_relabel_previously_executed_chunk(invalid):
+    async def scenario():
+        policy = FakePolicy(None)
+
+        class SequenceSocket(FakeSocket):
+            def __init__(self):
+                super().__init__()
+                self.responses = iter([_actions(), invalid, _actions()])
+                self.received = 0
+
+            async def recv(self):
+                if self.received == 2:
+                    assert len(policy._arm.targets) == 1
+                    assert len(policy._gripper.targets) == 1
+                self.received += 1
+                return pack_message({"action": next(self.responses)})
+
+        policy._policy_model.socket = SequenceSocket()
+        result = await policy.do_command(
+            {
+                "command": "execute",
+                "max_chunks": 3,
+                "action_prefix_steps": 1,
+                "max_consecutive_rejections": 1,
+            }
+        )
+        assert result["state"] == "completed"
+        assert result["actions_executed"] == 2
+        assert result["rejected_chunks"] == 1
+        first, held, last = result["conditioning"]
+        assert first["rejection_reason"] == last["rejection_reason"] == ""
+        assert not first.get("held") and not last.get("held")
+        assert held["held"] and held["rejection_reason"]
 
     asyncio.run(scenario())
 

@@ -147,6 +147,7 @@ class CosmosPolicy(MLModel, EasyResource):
         self._contract_error = "service is not configured"
         self._policy_server = PolicyServerSupervisor(default_data_root(), name)
         self._server_task: asyncio.Task[None] | None = None
+        self._startup_stage = ""
         self._server_error = ""
         # The upstream server handles one request at a time; serialize callers here.
         self._infer_lock = asyncio.Lock()
@@ -180,6 +181,7 @@ class CosmosPolicy(MLModel, EasyResource):
         self._policy_server = PolicyServerSupervisor(parsed.data_root, self.name)
         self._load_contract()
         if parsed.server_uri is None:
+            self._startup_stage = "validating export"
             self._server_task = asyncio.get_running_loop().create_task(
                 self._run_policy_server(), name=f"policy-server:{self.name}"
             )
@@ -208,25 +210,55 @@ class CosmosPolicy(MLModel, EasyResource):
     # Policy-server supervision ------------------------------------------------
 
     async def _run_policy_server(self) -> None:
+        startup = asyncio.create_task(self._start_policy_server())
+        started = asyncio.get_running_loop().time()
         try:
-            await self._start_policy_server()
+            while True:
+                done, _ = await asyncio.wait({startup}, timeout=30.0)
+                if done:
+                    await startup
+                    break
+                self.logger.info(
+                    "managed policy-server startup in progress; stage=%s; "
+                    "elapsed_sec=%.0f; log_path=%s",
+                    self._startup_stage,
+                    asyncio.get_running_loop().time() - started,
+                    self._policy_server.log_path,
+                )
         except Exception as exc:
             self._server_error = f"{type(exc).__name__}: {exc}"
-            self.logger.error("managed policy-server start failed: %s", self._server_error)
+            self.logger.error(
+                "managed policy-server start failed; stage=%s; log_path=%s; error=%s",
+                self._startup_stage,
+                self._policy_server.log_path,
+                self._server_error,
+            )
             return
+        finally:
+            self._startup_stage = ""
+            startup.cancel()
+            await asyncio.gather(startup, return_exceptions=True)
         await self._watch_policy_server()
 
     async def _start_policy_server(self) -> Mapping[str, ValueTypes]:
         config = self._require_config()
         self.logger.info(
-            "managed policy-server start requested; host=%s; port=%s",
+            "managed policy-server start requested; stage=%s; host=%s; port=%s; log_path=%s",
+            self._startup_stage,
             config.policy_server_host,
             config.policy_server_port,
+            self._policy_server.log_path,
         )
         model = validate_model_path(config.model_path)
         await asyncio.to_thread(validate_runtime_manifest, model)
         command = runtime_command(
             _RUNTIME_ROOT, model, config.policy_server_host, config.policy_server_port
+        )
+        self._startup_stage = "waiting for /healthz (environment provisioning / model loading)"
+        self.logger.info(
+            "managed policy-server startup; stage=%s; log_path=%s",
+            self._startup_stage,
+            self._policy_server.log_path,
         )
         result = await asyncio.to_thread(
             self._policy_server.start,
@@ -269,13 +301,37 @@ class CosmosPolicy(MLModel, EasyResource):
         config = self._require_config()
         if config.server_uri is not None:
             return f"external policy server at {config.uri} is unreachable"
-        status = await asyncio.to_thread(self._policy_server.status)
+        status = await self.get_status()
         detail = f"managed policy server is {status.get('state', 'unknown')}"
         if self._server_error:
             detail += f"; last error: {self._server_error}"
-        elif self._server_task is not None and not self._server_task.done():
-            detail += "; startup is still in progress"
+        elif status["starting"]:
+            detail += f"; startup is still in progress; stage={status['startup_stage']}"
+        if status.get("log_path"):
+            detail += f"; log_path={status['log_path']}"
         return detail
+
+    async def get_status(
+        self, *, timeout: Optional[float] = None, **kwargs: Any
+    ) -> Mapping[str, ValueTypes]:
+        config = self._require_config()
+        if config.server_uri is not None:
+            status: dict[str, Any] = {"state": "external", "server_uri": config.uri}
+        else:
+            status = await asyncio.to_thread(self._policy_server.status)
+            if self._startup_stage and status["state"] == "absent":
+                status["state"] = "starting"
+            elif not self._startup_stage and status["state"] == "starting":
+                status["state"] = "unhealthy"
+        if self._closed:
+            status["state"] = "closed"
+        return {
+            **status,
+            "managed": config.server_uri is None,
+            "starting": bool(self._startup_stage) and not self._closed,
+            "startup_stage": self._startup_stage,
+            "last_error": self._server_error,
+        }
 
     # WebSocket client -----------------------------------------------------------
 
@@ -339,15 +395,16 @@ class CosmosPolicy(MLModel, EasyResource):
         if not isinstance(response, Mapping):
             raise ValueError("policy response must be an object")
         actions = response.get(ACTION_TENSOR)
-        if not isinstance(actions, np.ndarray) or actions.shape != ACTION_SHAPE:
-            shape = getattr(actions, "shape", None)
-            raise ValueError(
-                f"policy action must be a NumPy array with shape {ACTION_SHAPE}, got {shape}"
-            )
-        if actions.dtype.kind not in "fiu" or not np.isfinite(actions).all():
-            raise ValueError("policy action must contain only finite numeric values")
-        actions = np.array(actions, dtype=np.float32, copy=True)
-        actions[:, -1] = 1.0 - actions[:, -1]
+        if not isinstance(actions, np.ndarray):
+            raise ValueError("policy action must be a NumPy array")
+        if actions.dtype.kind not in "fiu":
+            raise ValueError("policy action must contain numeric values")
+        # Numeric chunks stay untrusted: the controller owns shape/finiteness rejection and hold/requery.
+        if actions.ndim == 2 and actions.shape[1] == ACTION_SHAPE[1]:
+            actions = np.array(actions, dtype=np.float32, copy=True)
+            actions[:, -1] = 1.0 - actions[:, -1]
+        else:
+            actions = np.asarray(actions, dtype=np.float32)
         outputs: Dict[str, NDArray] = {ACTION_TENSOR: actions}
         timing = response.get("server_timing", {})
         if isinstance(timing, Mapping):
@@ -433,4 +490,5 @@ class CosmosPolicy(MLModel, EasyResource):
             # The start thread cannot be cancelled; supervisor.close() rejects late launches.
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+        self._startup_stage = ""
         await asyncio.to_thread(self._policy_server.close)
