@@ -68,7 +68,7 @@ class CosmosConfig(BaseModel):
     model_data_root: str | None = "/opt/viam/arm-policy"
     policy_server_host: str = "127.0.0.1"
     policy_server_port: Annotated[int, Field(ge=1, le=65535)] = 8000
-    policy_server_readiness_timeout_sec: PositiveFiniteFloat = 900.0
+    policy_server_readiness_timeout_sec: PositiveFiniteFloat = 300.0
     # Set to reach a server this service does not own; no subprocess is started.
     server_uri: WebsocketUrl | None = None
     connect_timeout_sec: PositiveFiniteFloat = 10.0

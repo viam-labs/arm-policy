@@ -341,7 +341,7 @@ def test_config_ignores_controller_attributes_and_derives_server_defaults():
     assert parsed.model_path == "/models/x"
     assert parsed.uri == "ws://[::1]:9001"
     assert parsed.model_data_root == "/opt/viam/arm-policy"
-    assert parsed.policy_server_readiness_timeout_sec == 900.0
+    assert parsed.policy_server_readiness_timeout_sec == 300.0
 
 
 def test_new_starts_the_server_once_and_close_stops_it(tmp_path, monkeypatch):
