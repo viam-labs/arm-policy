@@ -24,6 +24,7 @@ from typing import (
 from uuid import uuid4
 
 import numpy as np
+from grpclib import GRPCError, Status
 from PIL import Image
 from pydantic import (
     BaseModel,
@@ -671,6 +672,20 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _unimplemented(exc: BaseException) -> bool:
+    # A remote gripper raises GRPCError; an in-process one raises a ViamGRPCError.
+    if isinstance(exc, GRPCError):
+        return exc.status == Status.UNIMPLEMENTED
+    return getattr(exc, "grpc_code", None) == Status.UNIMPLEMENTED
+
+
+def _percent_open(gripper: float) -> float:
+    """Map between the contract gripper (0=open) and the gripper API (0=closed).
+
+    The clamped inversion is its own inverse, so it serves both directions."""
+    return 1.0 - min(max(float(gripper), 0.0), 1.0)
+
+
 class Policy(Generic, EasyResource):
     MODEL: ClassVar[Model] = Model(ModelFamily(NAMESPACE, FAMILY), "policy")
 
@@ -689,6 +704,7 @@ class Policy(Generic, EasyResource):
         self._owner_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
         self._execution_task: Optional[asyncio.Task[Mapping[str, ValueTypes]]] = None
+        self._gripper_command: Optional[asyncio.Task[None]] = None
         self._policy_model: MLModel | None = None
         self._generation = 0
         self._closed = False
@@ -809,6 +825,10 @@ class Policy(Generic, EasyResource):
         self, config: ComponentConfig, dependencies: Mapping[ResourceName, ResourceBase]
     ) -> None:
         parsed = Config.model_validate(get_attrs(config))
+        if self._gripper_command is not None:
+            # A SetPercentOpen call on the replaced gripper must not keep running; the
+            # dispatcher fails the run when it sees the cancelled call.
+            self._gripper_command.cancel()
         self._world = (
             self._dependency(dependencies, Generic, parsed.world, "world")
             if parsed.world is not None
@@ -876,7 +896,20 @@ class Policy(Generic, EasyResource):
     async def _gripper_input(self) -> list[float]:
         if self._config.contract.embodiment.gripper_mode == "binary":
             return [self._binary_gripper_state]
-        return [float(value) for value in await self._gripper.get_current_inputs()]
+        try:
+            percent_open = float(await self._gripper.get_percent_open())
+        except Exception as exc:
+            if _unimplemented(exc):
+                raise RuntimeError(
+                    f"gripper {self._config.gripper!r} does not implement "
+                    "GetPercentOpen; gripper_mode: position requires a gripper module "
+                    "that implements GetPercentOpen and SetPercentOpen"
+                ) from exc
+            raise
+        if not math.isfinite(percent_open):
+            raise ValueError("gripper returned a non-finite percent open")
+        # The gripper API is 0=closed, 1=open; the contract is 0=open, 1=closed.
+        return [_percent_open(percent_open)]
 
     async def _observation(self, prompt: str) -> dict[str, Any]:
         camera_requests = [
@@ -1288,6 +1321,44 @@ class Policy(Generic, EasyResource):
         async for _ in stream:
             pass
 
+    def _send_gripper_target(self, gripper: float) -> None:
+        self._gripper_command = asyncio.ensure_future(
+            self._gripper.set_percent_open(_percent_open(gripper))
+        )
+
+    def _gripper_command_idle(self) -> bool:
+        """Return whether no SetPercentOpen call is in flight; raise a finished failure."""
+        command = self._gripper_command
+        if command is None:
+            return True
+        if not command.done():
+            return False
+        self._gripper_command = None
+        if command.cancelled():
+            raise RuntimeError("gripper SetPercentOpen was cancelled")
+        if (exc := command.exception()) is not None:
+            raise RuntimeError(
+                f"gripper SetPercentOpen failed: {type(exc).__name__}: {exc}"
+            ) from exc
+        return True
+
+    async def _settle_gripper_command(self, operation: Any, generation: int) -> None:
+        if self._gripper_command is not None:
+            await self._wait_cancellable(
+                asyncio.wait((self._gripper_command,)),
+                self._config.connect_timeout_sec,
+                operation,
+                generation,
+                "gripper SetPercentOpen",
+            )
+            self._gripper_command_idle()
+
+    async def _cancel_gripper_command(self) -> None:
+        command, self._gripper_command = self._gripper_command, None
+        if command is not None:
+            command.cancel()
+            await asyncio.gather(command, return_exceptions=True)
+
     async def _dispatch_position_gripper(
         self,
         actions: np.ndarray,
@@ -1295,8 +1366,10 @@ class Policy(Generic, EasyResource):
         operation: Any,
         generation: int,
         deadline_tolerance: float,
-    ) -> list[float]:
+    ) -> tuple[list[float], int, float | None]:
         lateness_samples: list[float] = []
+        skipped = 0
+        pending: float | None = None
         for action_index, action in enumerate(actions):
             deadline = prefix_started + action_index * self._period_s
             delay = deadline - time.monotonic()
@@ -1310,18 +1383,18 @@ class Policy(Generic, EasyResource):
                     f"action {action_index} missed its deadline by {lateness:.6f}s"
                 )
             lateness_samples.append(lateness)
-            await self._wait_cancellable(
-                self._gripper.do_command(
-                    {"command": "set_input", "value": float(action[6])}
-                ),
-                self._period_s + deadline_tolerance,
-                operation,
-                generation,
-                "gripper target dispatch",
-            )
+            # SetPercentOpen blocks until the jaws settle. While a call is in flight
+            # this step's target is skipped, not queued, so a slow gripper never
+            # stalls the step clock; the latest skipped target is sent at prefix end.
+            if self._gripper_command_idle():
+                self._send_gripper_target(float(action[6]))
+                pending = None
+            else:
+                skipped += 1
+                pending = float(action[6])
             self._status.action_index = action_index + 1
             self._status.actions_executed += 1
-        return lateness_samples
+        return lateness_samples, skipped, pending
 
     def _binary_prefix(self, actions: np.ndarray) -> tuple[np.ndarray, float | None]:
         for action_index, action in enumerate(actions):
@@ -1403,22 +1476,31 @@ class Policy(Generic, EasyResource):
             )
 
         prefix_started = time.monotonic()
-        _, lateness_samples = await self._wait_cancellable(
-            asyncio.gather(
-                self._stream_arm_prefix(actions, current_joints),
-                self._dispatch_position_gripper(
-                    actions,
-                    prefix_started,
-                    operation,
-                    generation,
-                    deadline_tolerance,
+        try:
+            _, (lateness_samples, skipped, pending) = await self._wait_cancellable(
+                asyncio.gather(
+                    self._stream_arm_prefix(actions, current_joints),
+                    self._dispatch_position_gripper(
+                        actions,
+                        prefix_started,
+                        operation,
+                        generation,
+                        deadline_tolerance,
+                    ),
                 ),
-            ),
-            len(actions) * self._period_s + self._config.connect_timeout_sec,
-            operation,
-            generation,
-            "trajectory dispatch",
-        )
+                len(actions) * self._period_s + self._config.connect_timeout_sec,
+                operation,
+                generation,
+                "trajectory dispatch",
+            )
+            # The prefix's final gripper target is never dropped: wait out the call
+            # in flight, then send the latest skipped target.
+            await self._settle_gripper_command(operation, generation)
+            if pending is not None:
+                self._send_gripper_target(pending)
+                await self._settle_gripper_command(operation, generation)
+        finally:
+            await self._cancel_gripper_command()
         return {
             "gripper_mode": "position",
             "requested_steps": len(actions),
@@ -1427,6 +1509,7 @@ class Policy(Generic, EasyResource):
             "settle_sec": 0.0,
             "elapsed_sec": time.monotonic() - prefix_started,
             "max_dispatch_lateness_sec": max(lateness_samples, default=0.0),
+            "gripper_targets_skipped": skipped,
         }
 
     async def _safe_stop(self) -> list[str]:

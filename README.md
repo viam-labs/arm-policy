@@ -15,6 +15,10 @@ The MLModel service never downloads models itself; viam-server deploys the packa
 - Set the controller's `policy_model` to the MLModel service name. Keep arm, gripper, camera, prompt, and safety/execution settings on the controller.
 - Remove `policy_server_autoclose` and calls to the `policy_server` start/stop/status commands. The service starts its server automatically and always stops it on close; service configuration edits restart it. Controller edits do not restart the server.
 
+## Gripper requirements
+
+For contracts with `gripper_mode: position` (UR20 with `robotiq_2f_85`), the controller commands and reads the gripper through the gripper API's `SetPercentOpen` and `GetPercentOpen` (Viam Python SDK 0.86.0 or later), inverting between the API's `0` = closed scale and the contract's `0=open, 1=closed` convention. The gripper module must implement both methods; the former `set_input` DoCommand and `GetCurrentInputs` are no longer used. `binary` contracts still use `Open` and `Grab`.
+
 
 
 ## Development

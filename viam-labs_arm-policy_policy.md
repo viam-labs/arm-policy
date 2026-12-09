@@ -57,7 +57,7 @@ See the [MLModel service documentation](viam-labs_arm-policy_cosmos.md) for its 
 |---|---:|---|
 | `world` | `null` | Optional Generic world resource used when an execute command sets `progress_prop`. Omit for physical execution; configure explicitly (for example, `"sim-world"`) to enable world-backed progress diagnostics. |
 | `arm` | `pick-arm` | Arm resource receiving validated targets. |
-| `gripper` | `pick-gripper` | Gripper resource receiving commands selected by the policy contract's embodiment. |
+| `gripper` | `pick-gripper` | Gripper resource receiving commands selected by the policy contract's embodiment. For `gripper_mode: position` it must implement `SetPercentOpen` and `GetPercentOpen`. |
 | `fixed_camera` | `scene-cam` | Camera returning exactly one 1280x720 or 640x360 image. |
 | `fixed_camera_2` | `third-cam` | Second fixed camera, using the same supported sizes as `fixed_camera`. Set to `""` to reuse `fixed_camera` for both exterior views. |
 | `wrist_camera` | `wrist-cam` | Camera returning exactly one 640x480 image. |
@@ -77,7 +77,7 @@ the contract is read from the policy model's `Metadata`.
 | `max_chunks` | `1` | Receding-horizon chunks per execution, from 1 through 100. |
 | `action_prefix_steps` | `8` | Steps executed from each conditioned chunk, from 1 through 32. Mutually exclusive with duration. |
 | `action_prefix_duration_sec` | — | Prefix duration from 0.05 through 1.6 seconds in 50 ms increments. |
-| `connect_timeout_sec` | `10` | Timeout for metadata fetches and arm sampling. |
+| `connect_timeout_sec` | `10` | Timeout for metadata fetches, arm sampling, and each end-of-prefix wait on a position gripper's `SetPercentOpen`. |
 | `inference_timeout_sec` | `120` | Observation/inference timeout per chunk. |
 | `deadline_tolerance_sec` | `0.5` | Maximum local target-dispatch lateness. |
 | `workspace_task_min_m` / `workspace_task_max_m` | — | Optional three-value task-space bounds; set together. |
@@ -128,8 +128,22 @@ Arm joint observations always come from `GetJointPositions`, and validated arm
 prefixes always use `MoveThroughJointPositionsStreamed`. The command path
 selects binary or continuous gripper behavior exclusively from
 `embodiment.gripper_mode` in the policy contract, not from the execution
-environment. `position` grippers receive normalized targets at the contract's
-`action_schema.fps` cadence.
+environment.
+
+`position` grippers use the gripper API's `SetPercentOpen` and `GetPercentOpen`,
+so the gripper module must implement both (viam-server falls back to
+`Open`/`Grab` for `SetPercentOpen`, but `GetPercentOpen` has no fallback and the
+run fails with a clear error). The gripper API scale is `0` = closed, `1` = open,
+the inverse of the contract's `0=open, 1=closed`, so the runner sends
+`1 - target` and observes `1 - percent_open`, each clamped to `[0, 1]`.
+`SetPercentOpen` blocks until the jaws settle, so the runner issues at most one
+call at a time: each step at the contract's `action_schema.fps` cadence sends its
+target only if no call is in flight and otherwise skips it, so a slow gripper
+never delays the arm. At the end of the prefix the runner waits for the call in
+flight and then sends the latest skipped target, each wait bounded by
+`connect_timeout_sec`. A failed or timed-out call fails the run, and stop,
+cancellation and errors cancel the call in flight. `actuation_timing` reports
+`gripper_targets_skipped` per prefix.
 
 `binary` grippers expose last-commanded `0`/`1` state. The runner applies
 hysteresis to policy output and truncates the current arm prefix at the first

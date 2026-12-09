@@ -8,11 +8,13 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from grpclib import GRPCError, Status
 from PIL import Image
 from viam.components.arm import Arm, JointPositions
 from viam.components.camera import Camera
 from viam.components.generic import Generic
 from viam.components.gripper import Gripper
+from viam.errors import MethodNotImplementedError
 from viam.media.video import CameraMimeType, ViamImage
 from viam.operations import Operation
 from viam.proto.app.robot import ComponentConfig
@@ -88,20 +90,49 @@ class FakeArm:
 
 
 class FakeGripper:
-    def __init__(self, delay=0.0):
-        self.targets = []
+    """Position gripper on the Viam API scale (0=closed, 1=open); SetPercentOpen blocks."""
+
+    def __init__(self, delay=0.0, *, percent_open=1.0, error=None, read_error=None):
+        self.percent_open_calls = []
+        self.percent_open = percent_open
         self.stops = 0
         self.delay = delay
+        self.error = error
+        self.read_error = read_error
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self.cancelled = 0
+        self.call_started = asyncio.Event()
 
-    async def get_current_inputs(self):
-        return [0.0]
+    @property
+    def targets(self):
+        """Commanded targets in the contract convention (0=open, 1=closed)."""
+        return [1.0 - value for value in self.percent_open_calls]
+
+    async def get_percent_open(self):
+        if self.read_error is not None:
+            raise self.read_error
+        return self.percent_open
+
+    async def set_percent_open(self, percent_open):
+        self.percent_open_calls.append(percent_open)
+        self.call_started.set()
+        self.in_flight += 1
+        self.max_in_flight = max(self.max_in_flight, self.in_flight)
+        try:
+            if self.delay:
+                await asyncio.sleep(self.delay)
+        except asyncio.CancelledError:
+            self.cancelled += 1
+            raise
+        finally:
+            self.in_flight -= 1
+        if self.error is not None:
+            raise self.error
+        self.percent_open = percent_open
 
     async def do_command(self, command):
-        assert command["command"] == "set_input"
-        if self.delay:
-            await asyncio.sleep(self.delay)
-        self.targets.append(command["value"])
-        return {"accepted": True}
+        raise AssertionError(f"gripper received custom command: {command}")
 
     async def stop(self):
         self.stops += 1
@@ -226,8 +257,11 @@ class PhysicalFakeGripper:
     async def stop(self):
         self.stops += 1
 
-    async def get_current_inputs(self):
-        raise AssertionError("physical gripper input API is not normalized")
+    async def get_percent_open(self):
+        raise AssertionError("binary gripper state is last-commanded, not measured")
+
+    async def set_percent_open(self, percent_open):
+        raise AssertionError("binary gripper received a percent-open target")
 
     async def do_command(self, command):
         raise AssertionError(f"physical gripper received custom command: {command}")
@@ -1193,22 +1227,144 @@ def test_sdk_operation_cancellation_stops_inference():
     asyncio.run(scenario())
 
 
-def test_slow_gripper_latch_causes_deadline_rejection_without_catchup():
+def test_position_gripper_inverts_contract_convention_at_the_api():
     async def scenario():
-        policy = FakePolicy(
-            pack_message({"action": _actions()}), gripper=FakeGripper(delay=0.08)
-        )
+        actions = _actions()
+        actions[:2, 6] = (0.2, 0.9)
+        gripper = FakeGripper(percent_open=0.3)
+        policy = FakePolicy(None, gripper=gripper)
+
+        async def infer(inputs):
+            # 30% open on the API scale is 0.7 in the contract's 0=open convention.
+            assert inputs["observation/gripper_position"].tolist() == pytest.approx([0.7])
+            return {"action": actions}
+
+        policy._policy_model.infer = infer
+        result = await policy.do_command({"command": "execute", "action_prefix_steps": 2})
+
+        assert result["state"] == "completed"
+        assert gripper.percent_open_calls == pytest.approx([0.8, 0.1])
+        # The post-prefix readback reports the settled opening in contract units.
+        assert result["progress"][-1]["gripper_position"] == pytest.approx(0.9)
+
+    asyncio.run(scenario())
+
+
+def test_slow_gripper_skips_steps_in_flight_and_delivers_the_final_target():
+    async def scenario():
+        actions = _actions()
+        actions[:6, 6] = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6)
+        actions[:, 6] = 1.0 - actions[:, 6]  # sent inverted, as the server does
+        gripper = FakeGripper(delay=0.12)
+        policy = FakePolicy(pack_message({"action": actions}), gripper=gripper)
+
         result = await policy.do_command(
             {
                 "command": "execute",
-                "action_prefix_steps": 4,
+                "action_prefix_steps": 6,
                 "deadline_tolerance_sec": 0.01,
             }
         )
+
+        # A gripper slower than the step period no longer stalls the step clock.
+        assert result["state"] == "completed", result["error"]
+        assert result["actions_executed"] == 6
+        assert len(policy._arm.targets) == 6
+        timing = result["actuation_timing"][0]
+        assert timing["max_dispatch_lateness_sec"] <= 0.01
+        skipped = timing["gripper_targets_skipped"]
+        assert skipped > 0
+        # Calls never overlap: intermediate targets are dropped, the first and the
+        # latest skipped (final) target are delivered, in order.
+        assert gripper.max_in_flight == 1
+        sent = gripper.targets
+        assert len(sent) == 6 - skipped + 1
+        assert sent[0] == pytest.approx(0.1) and sent[-1] == pytest.approx(0.6)
+        assert sent == sorted(sent)
+        assert policy._gripper_command is None
+
+    asyncio.run(scenario())
+
+
+def test_background_set_percent_open_failure_fails_the_run():
+    async def scenario():
+        gripper = FakeGripper(delay=0.07, error=GRPCError(Status.INTERNAL, "jammed"))
+        policy = FakePolicy(pack_message({"action": _actions()}), gripper=gripper)
+
+        result = await policy.do_command(
+            {"command": "execute", "action_prefix_steps": 4, "max_chunks": 2}
+        )
+
         assert result["state"] == "failed"
-        assert "dispatch" in result["error"]
+        assert "SetPercentOpen failed" in result["error"]
+        assert "jammed" in result["error"]
+        assert result["executed_prefixes"] == 0
         assert policy._arm.stops and policy._gripper.stops
-        assert len(policy._arm.targets) <= 1 and len(policy._gripper.targets) <= 1
+        assert policy._gripper_command is None
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("final_step", [False, True])
+def test_stop_cancels_in_flight_set_percent_open(final_step):
+    async def scenario():
+        gripper = FakeGripper(delay=60.0)
+        policy = FakePolicy(pack_message({"action": _actions()}), gripper=gripper)
+        prefix = 1 if final_step else 8
+        executing = asyncio.create_task(
+            policy.do_command({"command": "execute", "action_prefix_steps": prefix})
+        )
+        await asyncio.wait_for(gripper.call_started.wait(), timeout=2.0)
+        if final_step:
+            # The step loop is done; the run waits on the in-flight final target.
+            while not policy._arm.targets:
+                await asyncio.sleep(0.01)
+
+        stopped = await asyncio.wait_for(policy.do_command({"command": "stop"}), 2.0)
+        result = await executing
+
+        assert result["state"] == stopped["state"] == "stopped"
+        assert gripper.cancelled == 1 and gripper.in_flight == 0
+        assert policy._gripper_command is None
+        assert policy._arm.stops and policy._gripper.stops
+
+    asyncio.run(scenario())
+
+
+def test_hung_set_percent_open_times_out_at_prefix_end():
+    async def scenario():
+        gripper = FakeGripper(delay=60.0)
+        policy = FakePolicy(pack_message({"action": _actions()}), gripper=gripper)
+        policy._config.connect_timeout_sec = 0.2
+
+        result = await policy.do_command({"command": "execute", "action_prefix_steps": 2})
+
+        assert result["state"] == "failed"
+        assert "gripper SetPercentOpen timed out" in result["error"]
+        assert gripper.cancelled == 1 and gripper.in_flight == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        MethodNotImplementedError("get_percent_open"),
+        GRPCError(Status.UNIMPLEMENTED, "unimplemented"),
+    ],
+)
+def test_unimplemented_get_percent_open_fails_with_clear_error(error):
+    async def scenario():
+        gripper = FakeGripper(read_error=error)
+        policy = FakePolicy(pack_message({"action": _actions()}), gripper=gripper)
+
+        result = await policy.do_command({"command": "execute"})
+
+        assert result["state"] == "failed"
+        assert "does not implement GetPercentOpen" in result["error"]
+        assert "gripper_mode: position" in result["error"]
+        assert not policy._arm.targets and not gripper.percent_open_calls
+        assert not policy.socket.sent
 
     asyncio.run(scenario())
 
