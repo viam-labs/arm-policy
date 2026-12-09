@@ -88,20 +88,27 @@ class FakeArm:
 
 
 class FakeGripper:
-    def __init__(self, delay=0.0):
+    def __init__(self, delay=0.0, error=None, percent_open=1.0):
         self.targets = []
+        self.calls = 0
         self.stops = 0
         self.delay = delay
+        self.error = error
+        self.percent_open = percent_open
 
-    async def get_current_inputs(self):
-        return [0.0]
+    async def get_percent_open(self, **kwargs):
+        return self.percent_open
 
-    async def do_command(self, command):
-        assert command["command"] == "set_input"
+    async def set_percent_open(self, percent_open, **kwargs):
+        self.calls += 1
         if self.delay:
             await asyncio.sleep(self.delay)
-        self.targets.append(command["value"])
-        return {"accepted": True}
+        if self.error is not None:
+            raise self.error
+        self.targets.append(percent_open)
+
+    async def do_command(self, command):
+        raise AssertionError(f"gripper received custom command: {command}")
 
     async def stop(self):
         self.stops += 1
@@ -226,8 +233,8 @@ class PhysicalFakeGripper:
     async def stop(self):
         self.stops += 1
 
-    async def get_current_inputs(self):
-        raise AssertionError("physical gripper input API is not normalized")
+    async def get_percent_open(self, **kwargs):
+        raise AssertionError("binary gripper has no percent-open reading")
 
     async def do_command(self, command):
         raise AssertionError(f"physical gripper received custom command: {command}")
@@ -660,6 +667,17 @@ def test_arm_observation_uses_standard_degree_api():
     asyncio.run(scenario())
 
 
+def test_gripper_observation_inverts_percent_open_to_contract_convention():
+    async def scenario():
+        policy = FakePolicy(b"", gripper=FakeGripper(percent_open=0.75))
+
+        observation = await policy._observation("pick")
+
+        assert observation["observation/gripper_position"] == pytest.approx([0.25])
+
+    asyncio.run(scenario())
+
+
 def test_observation_accepts_either_fixed_size_unless_one_is_configured():
     async def scenario():
         policy = FakePolicy(b"")
@@ -951,7 +969,7 @@ def test_finite_gripper_outputs_are_projected_to_actuator_limits():
         )
 
         assert result["state"] == "completed"
-        assert policy._gripper.targets == [0.0, 1.0, 0.0]
+        assert policy._gripper.targets == [1.0, 0.0, 1.0]
         assert result["conditioning"][0]["gripper_projection_max"] == pytest.approx(
             0.4, abs=1e-6
         )
@@ -1193,22 +1211,80 @@ def test_sdk_operation_cancellation_stops_inference():
     asyncio.run(scenario())
 
 
-def test_slow_gripper_latch_causes_deadline_rejection_without_catchup():
+def test_slow_gripper_skips_steps_instead_of_missing_deadlines():
     async def scenario():
         policy = FakePolicy(
-            pack_message({"action": _actions()}), gripper=FakeGripper(delay=0.08)
+            pack_message({"action": _actions()}), gripper=FakeGripper(delay=0.3)
         )
         result = await policy.do_command(
             {
                 "command": "execute",
                 "action_prefix_steps": 4,
-                "deadline_tolerance_sec": 0.01,
+                "deadline_tolerance_sec": 0.1,
             }
         )
+        assert result["state"] == "completed"
+        assert result["actions_executed"] == 4
+        assert policy._gripper.calls == len(policy._gripper.targets) == 1
+
+    asyncio.run(scenario())
+
+
+def test_slow_gripper_still_reaches_the_final_target():
+    async def scenario():
+        actions = _actions()
+        actions[:4, 6] = (0.0, 0.0, 0.0, 1.0)
+        policy = FakePolicy(
+            pack_message({"action": actions}), gripper=FakeGripper(delay=0.3)
+        )
+        result = await policy.do_command(
+            {
+                "command": "execute",
+                "action_prefix_steps": 4,
+                "deadline_tolerance_sec": 0.1,
+            }
+        )
+        assert result["state"] == "completed"
+        assert policy._gripper.targets == [0.0, 1.0]
+
+    asyncio.run(scenario())
+
+
+def test_failed_gripper_command_fails_the_run_and_stops():
+    async def scenario():
+        policy = FakePolicy(
+            pack_message({"action": _actions()}),
+            gripper=FakeGripper(error=RuntimeError("jaw fault")),
+        )
+        result = await policy.do_command(
+            {"command": "execute", "action_prefix_steps": 3}
+        )
         assert result["state"] == "failed"
-        assert "dispatch" in result["error"]
+        assert "jaw fault" in result["error"]
         assert policy._arm.stops and policy._gripper.stops
-        assert len(policy._arm.targets) <= 1 and len(policy._gripper.targets) <= 1
+
+    asyncio.run(scenario())
+
+
+def test_stop_cancels_in_flight_gripper_command():
+    async def scenario():
+        policy = FakePolicy(
+            pack_message({"action": _actions()}), gripper=FakeGripper(delay=10.0)
+        )
+        executing = asyncio.create_task(
+            policy.do_command({"command": "execute", "action_prefix_steps": 4})
+        )
+
+        async def gripper_command_started():
+            while not policy._gripper.calls:
+                await asyncio.sleep(0.001)
+
+        await asyncio.wait_for(gripper_command_started(), timeout=2.0)
+        stopped = await policy.do_command({"command": "stop"})
+        result = await asyncio.wait_for(executing, timeout=1.0)
+        assert result["state"] == stopped["state"] == "stopped"
+        assert policy._gripper.targets == []
+        assert policy._arm.stops and policy._gripper.stops
 
     asyncio.run(scenario())
 
@@ -1348,7 +1424,8 @@ def test_controller_uses_mlmodel_gripper_convention_without_cosmos_compensation(
         policy._policy_model.infer = infer
         result = await policy.do_command({"command": "execute", "action_prefix_steps": 2})
         assert result["state"] == "completed"
-        assert policy._gripper.targets == pytest.approx([0.25, 0.25])
+        # The contract's 0.25 closed is 0.75 open on the gripper API.
+        assert policy._gripper.targets == pytest.approx([0.75, 0.75])
 
     asyncio.run(scenario())
 

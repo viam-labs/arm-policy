@@ -876,7 +876,7 @@ class Policy(Generic, EasyResource):
     async def _gripper_input(self) -> list[float]:
         if self._config.contract.embodiment.gripper_mode == "binary":
             return [self._binary_gripper_state]
-        return [float(value) for value in await self._gripper.get_current_inputs()]
+        return [1.0 - float(await self._gripper.get_percent_open())]
 
     async def _observation(self, prompt: str) -> dict[str, Any]:
         camera_requests = [
@@ -1297,30 +1297,50 @@ class Policy(Generic, EasyResource):
         deadline_tolerance: float,
     ) -> list[float]:
         lateness_samples: list[float] = []
-        for action_index, action in enumerate(actions):
-            deadline = prefix_started + action_index * self._period_s
-            delay = deadline - time.monotonic()
-            if delay > 0:
-                await asyncio.sleep(delay)
-            if await self._cancelled(operation, generation):
-                raise asyncio.CancelledError
-            lateness = time.monotonic() - deadline
-            if lateness > deadline_tolerance:
-                raise TimeoutError(
-                    f"action {action_index} missed its deadline by {lateness:.6f}s"
-                )
-            lateness_samples.append(lateness)
-            await self._wait_cancellable(
-                self._gripper.do_command(
-                    {"command": "set_input", "value": float(action[6])}
-                ),
-                self._period_s + deadline_tolerance,
-                operation,
-                generation,
-                "gripper target dispatch",
-            )
-            self._status.action_index = action_index + 1
-            self._status.actions_executed += 1
+        command: asyncio.Future[None] | None = None
+        target: float | None = None
+        sent: float | None = None
+        try:
+            for action_index, action in enumerate(actions):
+                deadline = prefix_started + action_index * self._period_s
+                delay = deadline - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                if await self._cancelled(operation, generation):
+                    raise asyncio.CancelledError
+                lateness = time.monotonic() - deadline
+                if lateness > deadline_tolerance:
+                    raise TimeoutError(
+                        f"action {action_index} missed its deadline by {lateness:.6f}s"
+                    )
+                lateness_samples.append(lateness)
+                if command is not None and command.done():
+                    command.result()
+                    command = None
+                # SetPercentOpen blocks until the jaws settle, so a step that finds
+                # the previous command still running skips its own instead of
+                # queueing it. The contract's gripper value is 0=open; the API's
+                # percent_open is 0=closed.
+                target = 1.0 - float(action[6])
+                if command is None:
+                    command = asyncio.ensure_future(
+                        self._gripper.set_percent_open(target)
+                    )
+                    sent = target
+                self._status.action_index = action_index + 1
+                self._status.actions_executed += 1
+            # A skipped step may have been the last, so send the final target once
+            # the running command finishes. Wait for both: cancelling a command, or
+            # the run's closing safe stop, would halt the jaws mid-move.
+            if command is not None:
+                await command
+            if sent != target:
+                command = asyncio.ensure_future(self._gripper.set_percent_open(target))
+                await command
+        finally:
+            if command is not None and not command.done():
+                command.cancel()
+                await asyncio.gather(command, return_exceptions=True)
         return lateness_samples
 
     def _binary_prefix(self, actions: np.ndarray) -> tuple[np.ndarray, float | None]:
