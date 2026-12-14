@@ -128,8 +128,16 @@ Arm joint observations always come from `GetJointPositions`, and validated arm
 prefixes always use `MoveThroughJointPositionsStreamed`. The command path
 selects binary or continuous gripper behavior exclusively from
 `embodiment.gripper_mode` in the policy contract, not from the execution
-environment. `position` grippers receive normalized targets at the contract's
-`action_schema.fps` cadence.
+environment. `position` grippers receive `SetPercentOpen(1 - value)` at the
+contract's `action_schema.fps` cadence and are observed as
+`1 - GetPercentOpen()`; the gripper API uses `0=closed`, the reverse of the
+contract. Because `SetPercentOpen` blocks until the jaws settle, a step whose
+previous command is still running skips its own, and the prefix's final target
+is sent once that command finishes. This needs viam-server 1.19.0 or later and a
+gripper that implements percent-open: viam-server falls back to `Grab`/`Open`
+for `SetPercentOpen`, but `GetPercentOpen` has no fallback. Each run starts by
+calling `GetProperties` and fails before any motion if the gripper does not
+implement it or reports `percent_open_supported: false`.
 
 `binary` grippers expose last-commanded `0`/`1` state. The runner applies
 hysteresis to policy output and truncates the current arm prefix at the first
