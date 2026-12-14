@@ -8,6 +8,8 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from grpclib.const import Status
+from grpclib.exceptions import GRPCError
 from PIL import Image
 from viam.components.arm import Arm, JointPositions
 from viam.components.camera import Camera
@@ -88,13 +90,22 @@ class FakeArm:
 
 
 class FakeGripper:
-    def __init__(self, delay=0.0, error=None, percent_open=1.0):
+    def __init__(
+        self, delay=0.0, error=None, percent_open=1.0, supported=True, properties_error=None
+    ):
         self.targets = []
         self.calls = 0
         self.stops = 0
         self.delay = delay
         self.error = error
         self.percent_open = percent_open
+        self.supported = supported
+        self.properties_error = properties_error
+
+    async def get_properties(self, **kwargs):
+        if self.properties_error is not None:
+            raise self.properties_error
+        return Gripper.Properties(percent_open_supported=self.supported)
 
     async def get_percent_open(self, **kwargs):
         return self.percent_open
@@ -1262,6 +1273,30 @@ def test_failed_gripper_command_fails_the_run_and_stops():
         assert result["state"] == "failed"
         assert "jaw fault" in result["error"]
         assert policy._arm.stops and policy._gripper.stops
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "gripper,match",
+    [
+        (FakeGripper(supported=False), "percent_open_supported=false"),
+        (
+            FakeGripper(properties_error=GRPCError(Status.UNIMPLEMENTED, "unknown method")),
+            "viam-server 1.19.0",
+        ),
+    ],
+    ids=["unsupported", "unimplemented"],
+)
+def test_position_gripper_without_percent_open_is_refused_before_motion(gripper, match):
+    async def scenario():
+        policy = FakePolicy(pack_message({"action": _actions()}), gripper=gripper)
+        result = await policy.do_command(
+            {"command": "execute", "action_prefix_steps": 3}
+        )
+        assert result["state"] == "failed"
+        assert match in result["error"]
+        assert policy._arm.streamed_batches == [] and gripper.targets == []
 
     asyncio.run(scenario())
 

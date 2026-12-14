@@ -135,7 +135,9 @@ contract. Because `SetPercentOpen` blocks until the jaws settle, a step whose
 previous command is still running skips its own, and the prefix's final target
 is sent once that command finishes. This needs viam-server 1.19.0 or later and a
 gripper that implements percent-open: viam-server falls back to `Grab`/`Open`
-for `SetPercentOpen`, but `GetPercentOpen` has no fallback.
+for `SetPercentOpen`, but `GetPercentOpen` has no fallback. Each run starts by
+calling `GetProperties` and fails before any motion if the gripper does not
+implement it or reports `percent_open_supported: false`.
 
 `binary` grippers expose last-commanded `0`/`1` state. The runner applies
 hysteresis to policy output and truncates the current arm prefix at the first

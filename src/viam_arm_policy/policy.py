@@ -24,6 +24,8 @@ from typing import (
 from uuid import uuid4
 
 import numpy as np
+from grpclib.const import Status
+from grpclib.exceptions import GRPCError
 from PIL import Image
 from pydantic import (
     BaseModel,
@@ -878,6 +880,25 @@ class Policy(Generic, EasyResource):
             return [self._binary_gripper_state]
         return [1.0 - float(await self._gripper.get_percent_open())]
 
+    async def _check_percent_open_supported(self) -> None:
+        # A gripper that reports false (vacuum, suction) need not fail GetPercentOpen,
+        # so the first observation alone would not catch it.
+        try:
+            properties = await self._gripper.get_properties()
+        except GRPCError as exc:
+            if exc.status is not Status.UNIMPLEMENTED:
+                raise
+            raise RuntimeError(
+                f"gripper {self._config.gripper!r} does not implement GetProperties; a "
+                "position gripper needs viam-server 1.19.0 or later and a gripper module "
+                "that implements GetProperties, SetPercentOpen and GetPercentOpen"
+            ) from exc
+        if not properties.percent_open_supported:
+            raise RuntimeError(
+                f"gripper {self._config.gripper!r} reports percent_open_supported=false, "
+                "but the policy contract's gripper_mode is position"
+            )
+
     async def _observation(self, prompt: str) -> dict[str, Any]:
         camera_requests = [
             self._fixed_camera.get_images(),
@@ -1483,6 +1504,14 @@ class Policy(Generic, EasyResource):
                 # Recorded rows stand in for the policy server; nothing else changes.
                 metadata = replay.metadata()
             self._status.server_metadata = _value_types(metadata)
+            if self._config.contract.embodiment.gripper_mode == "position":
+                await self._wait_cancellable(
+                    self._check_percent_open_supported(),
+                    self._config.connect_timeout_sec,
+                    operation,
+                    generation,
+                    "gripper properties",
+                )
             consecutive_rejections = 0
             for chunk_index in range(max_chunks):
                 if await self._cancelled(operation, generation):
